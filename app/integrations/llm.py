@@ -202,12 +202,41 @@ class LLMPlanner:
     ) -> dict:
         if not config.OPENROUTER_API_KEY:
             logger.warning("OPENROUTER_API_KEY not set — using mock meal plan")
-            return _MOCK_MEAL_PLAN
+            return self._scale_mock_to_budget(budget)
 
         messages = self._build_initial_messages(budget, user_profile)
         return self._run_agent_loop(messages)
 
     # ── Private ───────────────────────────────────────────────────────────────
+
+    def _scale_mock_to_budget(self, budget: float) -> dict:
+        """Scale mock meal plan quantities so total cost fits within budget."""
+        import copy
+        from app.integrations.scraper import PriceScraper
+
+        plan = copy.deepcopy(_MOCK_MEAL_PLAN)
+        prices = PriceScraper().get_prices([
+            item["name"]
+            for day in plan["days"]
+            for meal in day["meals"]
+            for item in meal["ingredients"]
+        ])
+
+        total = sum(
+            prices.get(item["name"], 2.99) * item["quantity"]
+            for day in plan["days"]
+            for meal in day["meals"]
+            for item in meal["ingredients"]
+        )
+
+        if total > budget:
+            scale = budget / total
+            for day in plan["days"]:
+                for meal in day["meals"]:
+                    for item in meal["ingredients"]:
+                        item["quantity"] = round(item["quantity"] * scale, 2)
+
+        return plan
 
     def _build_initial_messages(self, budget: float, user_profile: dict) -> list[dict]:
         diet = user_profile.get("diet", "omnivore")
@@ -218,10 +247,13 @@ class LLMPlanner:
             "You are a professional nutritionist and meal planner. "
             "Your goal is to create a 7-day meal plan (breakfast, lunch, dinner) "
             "that fits within the user's budget and dietary requirements.\n\n"
+            f"STRICT BUDGET CONSTRAINT: The total cost of ALL ingredients across ALL 7 days "
+            f"MUST NOT exceed ${budget:.2f}. This is a hard limit — do NOT return a plan that exceeds it.\n\n"
             "Use the available tools to:\n"
             "1. Call get_grocery_prices with your planned ingredients to check costs\n"
-            "2. Call get_nutrition_data to verify the nutritional balance of your plan\n"
-            "3. Adjust the plan if needed to stay within budget\n\n"
+            "2. Sum up the total cost. If it exceeds the budget, reduce quantities or swap for cheaper ingredients and re-check prices\n"
+            "3. Call get_nutrition_data to verify the nutritional balance of your plan\n"
+            "4. Only return the final plan when total_cost <= budget\n\n"
             "When you are satisfied the plan is nutritionally balanced and within budget, "
             "respond with ONLY a JSON object (no markdown) matching this exact schema:\n"
             '{"days": [{"day": "Monday", "meals": [{"name": "Breakfast", '
@@ -230,11 +262,12 @@ class LLMPlanner:
 
         user = (
             f"Create a 7-day meal plan for {servings} people.\n"
-            f"Weekly grocery budget: ${budget:.2f}\n"
+            f"Weekly grocery budget: ${budget:.2f} — total ingredient cost MUST stay at or below this amount.\n"
             f"Diet type: {diet}\n"
             f"Special preferences: {prefs}\n\n"
-            "Start by checking prices for the ingredients you plan to use, "
-            "then verify nutrition, then return the final meal plan JSON."
+            "Start by checking prices for the ingredients you plan to use. "
+            "Sum the costs — if over budget, adjust and re-check. "
+            "Then verify nutrition, then return the final meal plan JSON."
         )
 
         return [
